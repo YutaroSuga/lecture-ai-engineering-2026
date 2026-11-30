@@ -30,7 +30,14 @@
   "postCreateCommand": "pipx install uv && uv sync --frozen && echo '. ${containerWorkspaceFolder}/.devcontainer/load-dotenv.sh' >> ~/.bashrc",
   "customizations": {
     "vscode": {
-      "extensions": ["ms-python.python", "GitHub.copilot-chat", "hashicorp.terraform"],
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "anthropic.claude-code",
+        "GitHub.copilot-chat",
+        "hashicorp.terraform",
+        "esbenp.prettier-vscode"
+      ],
       "settings": {
         "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python"
       }
