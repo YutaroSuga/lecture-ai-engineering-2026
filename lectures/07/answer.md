@@ -436,6 +436,11 @@
 <!-- 宿題まで書き終え、もう AWS を使わないと決めたときに片付けて、この欄を書いて push します。
      期限を過ぎても発展を続ける場合は「後で行う」を選んで予定の時期を書き、片付けたらこの欄を書き直して push します。 -->
 
-- 片付けの状況：済 / 後で行う（予定の時期：　　）
-- `terraform destroy` の最後の行：
-- state 用のバケットの削除（`delete-state-bucket.sh` の最後の行。バケット名に含まれるアカウント ID は伏せます）：
+- 片付けの状況：済（2026-12-06）
+- `terraform destroy` の最後の行：`Apply complete! Resources: 0 added, 0 changed, 37 destroyed.`
+  - `terraform plan -destroy -out=destroy.tfplan` で削除の対象を確かめてから、そのファイルを `terraform apply` に渡して削除した（そのため、最後の行が `Destroy complete!` ではなく `Apply complete!` になっている）
+  - 削除したのは 37 個：STEP 4 で作った 36 個と、発展2 で加えたエイリアス `aws_lambda_alias.live`。CloudFront の削除に約 3 分かかった。削除後の `terraform state list` は 0 件
+  - Terraform の管理外のシークレット `simplechat/gemini-api-key`（発展1）は、`aws secretsmanager delete-secret --force-delete-without-recovery` で削除した
+- state 用のバケットの削除（`delete-state-bucket.sh` の最後の行。バケット名に含まれるアカウント ID は伏せます）：`バケット simplechat-tfstate-<ACCOUNT_ID>-us-east-1 を削除しました。`
+  - state の版（Versions）51 件と削除マーカー 35 件を消してから、バケットを削除した
+- 残っていないことの確認：AWS CLI で、S3（`simplechat` を含むバケット）・CloudFront（ディストリビューションと OAC）・Lambda・API Gateway・Cognito のユーザープール・CloudWatch Logs（`simplechat` を含むロググループ）・IAM ロール（`simplechat` を含むもの）・Secrets Manager が、どれも 0 件であることを確かめた
