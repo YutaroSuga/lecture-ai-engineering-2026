@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +34,19 @@ EXPERIMENT = "lec08-gate"
 
 # 回答の中の出典「第N回・PDF p.N」。N（回）を取り出す
 CITATION = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*\d+")
-CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回"}
+# 出典 1 つ分の回とページの並び。「第2回・PDF p.51, p.52」「第2回・PDF p.51、52」「第2回・PDF p.51-52」も読む
+CITATION_PAGES = re.compile(
+    r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*"
+    r"(p\.?\s*\d+(?:\s*(?:[,，、]|[-–〜~])\s*(?:p\.?\s*)?\d+)*)"
+)
+PAGE_RANGE = re.compile(r"(\d+)\s*[-–〜~]\s*(?:p\.?\s*)?(\d+)|(\d+)")
+CHECK_NAMES = {
+    "citation": "出典",
+    "searched": "検索",
+    "no_search_error": "検索エラーなし",
+    "expected_lecture": "根拠の回",
+    "cited_pages_retrieved": "出典のページ",
+}
 
 # 答えを決めるもの（モデル・指示・参照データ・行動・物差し）と、run に記録する項目の対応
 CATEGORIES = {
@@ -59,11 +71,17 @@ def load_gate_config() -> dict:
 
 def load_cases(config: dict) -> list[dict]:
     path = ROOT / config["eval_set"]
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def load_baseline() -> dict | None:
-    return json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else None
+    return (
+        json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.exists() else None
+    )
 
 
 # ---------------------------------------------------------------- 記録（MLflow）
@@ -72,8 +90,10 @@ def start_recording():
     try:
         import mlflow
     except ImportError:
-        print("[run] MLflow が見つからないので、記録しません。"
-              "記録するには `uv run --with mlflow==3.18.0 python -m app.gate` で実行してください")
+        print(
+            "[run] MLflow が見つからないので、記録しません。"
+            "記録するには `uv run --with mlflow==3.18.0 python -m app.gate` で実行してください"
+        )
         return None
     # app.agent を import する前に呼ぶ。後から呼ぶと、モデルとツールの呼び出しがトレースに残らない
     mlflow.pydantic_ai.autolog()
@@ -81,7 +101,9 @@ def start_recording():
     mlflow.set_tracking_uri(f"sqlite:///{MLFLOW_DIR / 'mlflow.db'}")
     if mlflow.get_experiment_by_name(EXPERIMENT) is None:
         # トレースの本体も .cache/mlflow/ に置く（指定しないと、実行した場所に mlruns/ ができる）
-        mlflow.create_experiment(EXPERIMENT, artifact_location=(MLFLOW_DIR / "artifacts").as_uri())
+        mlflow.create_experiment(
+            EXPERIMENT, artifact_location=(MLFLOW_DIR / "artifacts").as_uri()
+        )
     mlflow.set_experiment(EXPERIMENT)
     return mlflow
 
@@ -90,10 +112,20 @@ def start_recording():
 def git_info() -> tuple[str, bool]:
     """今のコミットと、コミットしていない変更があるか。"""
     try:
-        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
-                                capture_output=True, text=True, check=True).stdout.strip()
-        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT,
-                                capture_output=True, text=True, check=True).stdout.strip()
+        commit = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
         return commit, bool(status)
     except (OSError, subprocess.CalledProcessError):
         return "不明", False
@@ -108,8 +140,14 @@ def fingerprint(agent_module, config: dict) -> dict:
     # モデルに見えるツール（名前・説明文・引数）を、LLM を呼ばない TestModel で読み出す
     probe = TestModel(call_tools=[])
     agent_module.agent.run_sync("ツール一覧", model=probe)
-    tools = [{"name": t.name, "description": t.description, "parameters": t.parameters_json_schema}
-             for t in probe.last_model_request_parameters.function_tools]
+    tools = [
+        {
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters_json_schema,
+        }
+        for t in probe.last_model_request_parameters.function_tools
+    ]
     index = app_config.RAG_DB
     return {
         "model": app_config.MODEL,
@@ -125,22 +163,35 @@ def fingerprint(agent_module, config: dict) -> dict:
 
 
 def changed_categories(current: dict, base: dict) -> list[str]:
-    return [label for label, keys in CATEGORIES.items() if any(current.get(k) != base.get(k) for k in keys)]
+    return [
+        label
+        for label, keys in CATEGORIES.items()
+        if any(current.get(k) != base.get(k) for k in keys)
+    ]
 
 
 # ---------------------------------------------------------------- 段階0
 def stage0(current: dict, baseline: dict | None) -> bool:
     print("[段階0] テストを実行します（LLM を呼びません）")
-    proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
-                          cwd=ROOT, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,  # 失敗は returncode で見て、段階0の不合格として扱う
+    )
     lines = proc.stdout.strip().splitlines()
     print(f"  {lines[-1] if lines else proc.stderr.strip()[-200:]}")
     if baseline:
         changed = changed_categories(current, baseline["fingerprint"])
         if changed:
-            print(f"  ベースラインから変わったもの: {'、'.join(changed)}（答えが変わりうるので、段階1で測る必要があります）")
+            print(
+                f"  ベースラインから変わったもの: {'、'.join(changed)}（答えが変わりうるので、段階1で測る必要があります）"
+            )
         else:
-            print("  ベースラインから変わったもの: なし（答えを決めるものは同じです。CI なら段階1を省けます）")
+            print(
+                "  ベースラインから変わったもの: なし（答えを決めるものは同じです。CI なら段階1を省けます）"
+            )
     else:
         print("  ベースライン（data/eval/lec08_baseline.json）はまだありません")
     if proc.returncode != 0:
@@ -150,20 +201,44 @@ def stage0(current: dict, baseline: dict | None) -> bool:
 
 
 # ---------------------------------------------------------------- 段階1
-def check_answer(answer: str, called: list[str], search_errors: list[str], expect_lecture: int,
-                 retrieved: set[tuple[int, int]]) -> dict:
+def check_answer(
+    answer: str,
+    called: list[str],
+    search_errors: list[str],
+    expect_lecture: int,
+    retrieved: set[tuple[int, int]],
+) -> dict:
     """ルールで判定する。どれも LLM を呼ばずに決まる。
 
     retrieved は、検索で取得したページの (回, ページ) の集まり。例: {(2, 51), (2, 52)}
     """
     cited = {int(n) for n in CITATION.findall(answer)}
-    # TODO(第8回 宿題・実装): 回答に書いたページが retrieved に含まれるかを確かめるルールを足そう
+    pages = cited_pages(answer)
     return {
         "citation": bool(cited),
         "searched": "search_materials" in called,
         "no_search_error": not search_errors,
         "expected_lecture": expect_lecture in cited,
+        # 出典のページがすべて、検索で取得したページに含まれる（資料にないページを作っていない）。
+        # 出典がないときは、このルールでは落とさない（「出典」のルールで落ちる）
+        "cited_pages_retrieved": pages <= retrieved,
     }
+
+
+def cited_pages(answer: str) -> set[tuple[int, int]]:
+    """回答の出典から (回, ページ) を取り出す。例: 「第2回・PDF p.51, p.52」→ {(2, 51), (2, 52)}
+
+    「p.51-52」のような範囲は、範囲内のページすべてを出典とみなす。
+    """
+    pages = set()
+    for lecture, page_list in CITATION_PAGES.findall(answer):
+        for start, end, single in PAGE_RANGE.findall(page_list):
+            if single:
+                pages.add((int(lecture), int(single)))
+            else:
+                low, high = sorted((int(start), int(end)))
+                pages |= {(int(lecture), n) for n in range(low, high + 1)}
+    return pages
 
 
 def run_case(agent, case: dict, model) -> dict:
@@ -184,9 +259,13 @@ def run_case(agent, case: dict, model) -> dict:
                 payload = {}
             if payload.get("error"):
                 search_errors.append(payload["error"])
-            retrieved |= {(hit["lecture"], hit["page"]) for hit in payload.get("results", [])}
+            retrieved |= {
+                (hit["lecture"], hit["page"]) for hit in payload.get("results", [])
+            }
     answer = str(result.output)
-    checks = check_answer(answer, called, search_errors, case["expect_lecture"], retrieved)
+    checks = check_answer(
+        answer, called, search_errors, case["expect_lecture"], retrieved
+    )
     usage = result.usage
     return {
         "id": case["id"],
@@ -219,14 +298,20 @@ def run_case_with_retry(agent, case: dict, model, wait: float) -> dict:
         except ModelHTTPError as e:
             if e.status_code not in (429, 503) or attempt == 2:
                 raise
-            print(f"  {api_error_message(e.status_code)}（{wait:.0f} 秒待って再実行します）")
+            print(
+                f"  {api_error_message(e.status_code)}（{wait:.0f} 秒待って再実行します）"
+            )
             time.sleep(wait)
 
 
 def print_case(r: dict) -> None:
-    marks = "  ".join(f"{CHECK_NAMES[k]} {'✓' if ok else '✗'}" for k, ok in r["checks"].items())
+    marks = "  ".join(
+        f"{CHECK_NAMES[k]} {'✓' if ok else '✗'}" for k, ok in r["checks"].items()
+    )
     verdict = "合格" if r["passed"] else "不合格"
-    print(f"  {r['id']:<14} {marks}  → {verdict}（モデル応答 {r['requests']} 回・{r['latency_sec']:.1f} 秒）")
+    print(
+        f"  {r['id']:<14} {marks}  → {verdict}（モデル応答 {r['requests']} 回・{r['latency_sec']:.1f} 秒）"
+    )
     if not r["passed"]:
         for error in r["search_errors"]:
             print(f"      検索のエラー: {error}")
@@ -247,6 +332,7 @@ def summarize(rounds: list[list[dict]]) -> dict:
         "pass_rate": statistics.mean(r["passed"] for r in flat),
         "citation_rate": rate("citation"),
         "expected_lecture_rate": rate("expected_lecture"),
+        "cited_pages_retrieved_rate": rate("cited_pages_retrieved"),
         "search_error_rate": 1 - rate("no_search_error"),
         "requests_per_question": per_question("requests"),
         "searches_per_question": per_question("searches"),
@@ -263,42 +349,84 @@ def summarize(rounds: list[list[dict]]) -> dict:
     if len(rounds) > 1:
         # 回ごとの値のばらつき（標準偏差）。1回の点数ではなく、分布で記録する
         for key in ("pass_rate", "citation_rate"):
-            per_round = [statistics.mean(r["passed"] if key == "pass_rate" else r["checks"]["citation"]
-                                         for r in one_round) for one_round in rounds]
+            per_round = [
+                statistics.mean(
+                    r["passed"] if key == "pass_rate" else r["checks"]["citation"]
+                    for r in one_round
+                )
+                for one_round in rounds
+            ]
             metrics[f"{key}_std"] = statistics.stdev(per_round)
     return metrics
 
 
 def print_summary(metrics: dict, baseline: dict | None) -> None:
     print("[集計]")
-    labels = [("pass_rate", "退行ケースの合格率"), ("citation_rate", "出典付与率"),
-              ("search_error_rate", "検索エラーの割合"), ("requests_per_question", "1回の質問のモデル応答")]
+    labels = [
+        ("pass_rate", "退行ケースの合格率"),
+        ("citation_rate", "出典付与率"),
+        ("search_error_rate", "検索エラーの割合"),
+        ("requests_per_question", "1回の質問のモデル応答"),
+    ]
     for key, label in labels:
         value = metrics[key]
-        text = f"{value:.2f}" + (f" ± {metrics[key + '_std']:.2f}" if key + "_std" in metrics else "")
+        text = f"{value:.2f}" + (
+            f" ± {metrics[key + '_std']:.2f}" if key + "_std" in metrics else ""
+        )
         if baseline and key in baseline.get("metrics", {}):
             base = baseline["metrics"][key]
-            text += f"（ベースライン {base:.2f}" + (
-                f" ± {baseline['metrics'][key + '_std']:.2f}" if key + "_std" in baseline["metrics"] else "") + "）"
+            text += (
+                f"（ベースライン {base:.2f}"
+                + (
+                    f" ± {baseline['metrics'][key + '_std']:.2f}"
+                    if key + "_std" in baseline["metrics"]
+                    else ""
+                )
+                + "）"
+            )
         print(f"  {label}: {text}")
     base_latency = (baseline or {}).get("metrics", {}).get("latency_sec")
-    print(f"  1回の質問の時間: 平均 {metrics['latency_sec']:.1f} 秒・中央値 {metrics['latency_sec_median']:.1f} 秒・"
-          f"最大 {metrics['latency_sec_max']:.1f} 秒" + (f"（ベースライン 平均 {base_latency:.1f} 秒）" if base_latency else ""))
+    print(
+        f"  1回の質問の時間: 平均 {metrics['latency_sec']:.1f} 秒・中央値 {metrics['latency_sec_median']:.1f} 秒・"
+        f"最大 {metrics['latency_sec_max']:.1f} 秒"
+        + (f"（ベースライン 平均 {base_latency:.1f} 秒）" if base_latency else "")
+    )
 
 
 # ---------------------------------------------------------------- 実行
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="品質ゲート：段階0（テスト）→ 段階1（退行ケース）")
-    parser.add_argument("--stage", type=int, choices=[0, 1], default=1, help="どの段階まで走らせるか（既定 1）")
-    parser.add_argument("--repeat", type=int, default=1, help="退行ケースを同じ条件で何回まわすか（既定 1）")
+    parser = argparse.ArgumentParser(
+        description="品質ゲート：段階0（テスト）→ 段階1（退行ケース）"
+    )
+    parser.add_argument(
+        "--stage",
+        type=int,
+        choices=[0, 1],
+        default=1,
+        help="どの段階まで走らせるか（既定 1）",
+    )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="退行ケースを同じ条件で何回まわすか（既定 1）",
+    )
     parser.add_argument("--name", help="MLflow の run の名前（既定はコミット）")
-    parser.add_argument("--wait", type=float, default=30, help="レート制限のときに待つ秒数（既定 30）")
+    parser.add_argument(
+        "--wait", type=float, default=30, help="レート制限のときに待つ秒数（既定 30）"
+    )
     parser.add_argument("--no-record", action="store_true", help="MLflow に記録しない")
-    parser.add_argument("--save-baseline", action="store_true", help="結果をベースラインとして保存する（講師用）")
+    parser.add_argument(
+        "--save-baseline",
+        action="store_true",
+        help="結果をベースラインとして保存する（講師用）",
+    )
     args = parser.parse_args(argv)
 
     mlflow = None if args.no_record else start_recording()
-    from app import agent as agent_module  # autolog の後に import する（start_recording の説明）
+    from app import (
+        agent as agent_module,  # autolog の後に import する（start_recording の説明）
+    )
 
     config = load_gate_config()
     baseline = load_baseline()
@@ -309,15 +437,26 @@ def main(argv: list[str] | None = None) -> int:
         mlflow.tracing.enable()
     commit, dirty = git_info()
     name = args.name or (commit + ("+未コミットの変更" if dirty else ""))
-    print(f"[条件] モデル {current['model']} ／ 指示 {current['instructions_sha']} ／ "
-          f"評価セット {current['eval_set']} ／ コミット {commit}{'（未コミットの変更あり）' if dirty else ''}")
+    print(
+        f"[条件] モデル {current['model']} ／ 指示 {current['instructions_sha']} ／ "
+        f"評価セット {current['eval_set']} ／ コミット {commit}{'（未コミットの変更あり）' if dirty else ''}"
+    )
 
-    with (mlflow.start_run(run_name=name) if mlflow else nullcontext()):
+    with mlflow.start_run(run_name=name) if mlflow else nullcontext():
         if mlflow:
-            mlflow.log_params({**current, "git_commit": commit, "git_dirty": dirty, "repeat": args.repeat})
+            mlflow.log_params(
+                {
+                    **current,
+                    "git_commit": commit,
+                    "git_dirty": dirty,
+                    "repeat": args.repeat,
+                }
+            )
 
         if not stage0(current, baseline):
-            print("[判定] 不合格：段階0のテストが通りません。段階1（LLM を呼ぶ検査）は走らせずに止めます")
+            print(
+                "[判定] 不合格：段階0のテストが通りません。段階1（LLM を呼ぶ検査）は走らせずに止めます"
+            )
             if mlflow:
                 mlflow.set_tags({"gate": "fail", "stopped_at": "stage0"})
             return 1
@@ -333,7 +472,9 @@ def main(argv: list[str] | None = None) -> int:
 
         cases = load_cases(config)
         model = agent_module.build_model()
-        print(f"[段階1] 退行ケース {len(cases)} 件で回答を作り、ルールで判定します（LLM を呼びます）")
+        print(
+            f"[段階1] 退行ケース {len(cases)} 件で回答を作り、ルールで判定します（LLM を呼びます）"
+        )
         rounds = []
         try:
             for i in range(args.repeat):
@@ -358,25 +499,47 @@ def main(argv: list[str] | None = None) -> int:
         if passed:
             print("[判定] 合格：退行ケースはすべて合格しました")
         else:
-            print(f"[判定] 不合格：退行ケースのうち {failed} 件が不合格です。この変更はゲートで止まります")
+            print(
+                f"[判定] 不合格：退行ケースのうち {failed} 件が不合格です。この変更はゲートで止まります"
+            )
 
-        versions = sorted({r["model_version"] for one_round in rounds for r in one_round})
+        versions = sorted(
+            {r["model_version"] for one_round in rounds for r in one_round}
+        )
         if mlflow:
             mlflow.log_param("model_version", ", ".join(versions))
             mlflow.log_metrics(metrics)
-            mlflow.log_dict({"fingerprint": current, "rounds": rounds}, "gate_result.json")
-            mlflow.set_tags({"gate": "pass" if passed else "fail", "stopped_at": "stage1"})
+            mlflow.log_dict(
+                {"fingerprint": current, "rounds": rounds}, "gate_result.json"
+            )
+            mlflow.set_tags(
+                {"gate": "pass" if passed else "fail", "stopped_at": "stage1"}
+            )
             mlflow.flush_trace_async_logging()
-            print(f"[run] MLflow に記録しました（experiment: {EXPERIMENT} ／ run: {name}）")
+            print(
+                f"[run] MLflow に記録しました（experiment: {EXPERIMENT} ／ run: {name}）"
+            )
             print("  画面で見るには、別のターミナルで次を実行します:")
-            print("  uv run --with mlflow==3.18.0 mlflow server --backend-store-uri sqlite:///.cache/mlflow/mlflow.db --port 5000")
+            print(
+                "  uv run --with mlflow==3.18.0 mlflow server --backend-store-uri sqlite:///.cache/mlflow/mlflow.db --port 5000"
+            )
 
         if args.save_baseline:
-            BASELINE.write_text(json.dumps({
-                "measured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "model_version": versions, "repeat": args.repeat,
-                "fingerprint": current, "metrics": metrics,
-            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            BASELINE.write_text(
+                json.dumps(
+                    {
+                        "measured_at": datetime.now(UTC).isoformat(timespec="seconds"),
+                        "model_version": versions,
+                        "repeat": args.repeat,
+                        "fingerprint": current,
+                        "metrics": metrics,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             print(f"[baseline] {BASELINE.relative_to(ROOT)} に保存しました")
 
     return 0 if passed else 1
